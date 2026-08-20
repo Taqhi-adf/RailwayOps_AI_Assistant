@@ -1,0 +1,49 @@
+RAILWAY STANDARD OPERATING PROCEDURE
+
+Document ID: SOP-2026-SIG
+
+SECTION 4:
+SIGNAL COMMUNICATION FAILURE
+
+============================================================
+
+4.1 IMMEDIATE ACTIONS
+
+4.1.1
+
+In the event of a total signal communication failure at
+any station, the Station Master on duty must immediately
+notify the Section Controller.
+
+4.1.2
+
+Signals must be set to DANGER.
+
+4.1.3
+
+All approaching trains must be issued Paper Line Clear
+Tickets (PLCT) at preceding stations.
+
+============================================================
+
+4.2 RESTORATION AND MAINTENANCE
+
+4.2.1
+
+The Signal Inspector must reach the site within 30 minutes
+of the logged incident time.
+
+4.2.2
+
+No track section may be re-cleared without joint physical
+verification by Signal and Permanent Way Inspectors.
+
+============================================================
+
+IMPORTANT
+
+This document is provided as a demonstration knowledge
+source for the RailwayOps AI project.
+
+Operational decisions must follow the applicable official
+railway rules, regulations and instructions.

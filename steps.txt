@@ -1,0 +1,4006 @@
+Yes. I would change this project from **OpenAI API → Ollama local models**, so the application does not require an OpenAI API key or OpenAI quota.
+
+For your Windows/VS Code setup, I recommend:
+* **LLM:** Qwen3 4B through Ollama
+* **Embeddings:** `nomic-embed-text` through Ollama
+* **Agent orchestration:** LangGraph
+* **RAG:** FAISS
+* **Database:** MS SQL Server
+* **UI:** Streamlit
+* **SQL generation:** local Qwen3
+* **SQL execution:** read-only SQL Server account + application guardrails
+* **No OpenAI API key**
+* **No OpenAI quota**
+
+Ollama provides local model execution, and the current LangChain integration is `langchain-ollama`; `ChatOllama` supports tool calling. ([Docs by LangChain][1]) Qwen3 is available in several sizes through Ollama, including a relatively lightweight 4B model. ([Ollama][2]) For embeddings, `nomic-embed-text` is a dedicated local embedding model, while Qwen3 Embedding is another option if you have more hardware. ([Ollama][3])
+
+## ⚠️ First: security issue in the credentials you pasted
+You included an actual-looking OpenAI API key and an MS SQL password in your message.
+**Do not continue using that OpenAI key. Revoke/rotate it immediately** in your OpenAI account. Also change the SQL Server password if the database is reachable anywhere beyond your local machine.
+
+I will not reproduce the key or password below.
+---
+# 1. New architecture
+Your final architecture will be:
+```text
+                         ┌─────────────────────────┐
+                         │       Streamlit UI       │
+                         │       app.py             │
+                         └────────────┬────────────┘
+                                      │
+                                      ▼
+                         ┌─────────────────────────┐
+                         │       LangGraph         │
+                         │       graph.py          │
+                         └────────────┬────────────┘
+                                      │
+                         ┌────────────┴────────────┐
+                         │                         │
+                         ▼                         ▼
+                 ┌──────────────┐          ┌──────────────┐
+                 │ SQL Tool     │          │ RAG Tool     │
+                 │ sql_tool.py  │          │ railway_     │
+                 │              │          │ tools.py     │
+                 └──────┬───────┘          └──────┬───────┘
+                        │                         │
+                        ▼                         ▼
+                 ┌──────────────┐          ┌──────────────┐
+                 │ MS SQL       │          │ FAISS        │
+                 │ RailwayAI    │          │ Vector DB    │
+                 └──────────────┘          └──────┬───────┘
+                                                 │
+                                                 ▼
+                                      ┌────────────────────┐
+                                      │ Ollama Embeddings  │
+                                      │ nomic-embed-text   │
+                                      └────────────────────┘
+
+                         ┌─────────────────────────┐
+                         │ Ollama                  │
+                         │ Qwen3 4B                │
+                         │ Local LLM               │
+                         │ localhost:11434         │
+                         └─────────────────────────┘
+```
+
+LangGraph's current recommended pattern uses `StateGraph`, `MessagesState`, `START`, `END`, and `ToolNode` for tool-calling workflows. ([Docs by LangChain][4])
+
+---
+# 2. Final project structure
+Use this structure:
+```text
+RailwayOps_AI_Assistant/
+│
+├── .env
+├── .env.example
+├── .gitignore
+├── Dockerfile
+├── README.md
+├── requirements.txt
+│
+├── app.py
+│
+├── app/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── graph.py
+│   ├── llm.py
+│   │
+│   ├── db/
+│   │   ├── __init__.py
+│   │   ├── connection.py
+│   │   └── schema_info.py
+│   │
+│   ├── rag/
+│   │   ├── __init__.py
+│   │   ├── ingest.py
+│   │   └── retriever.py
+│   │
+│   ├── services/
+│   │   ├── __init__.py
+│   │   └── audit.py
+│   │
+│   └── tools/
+│       ├── __init__.py
+│       ├── railway_tools.py
+│       └── sql_tool.py
+│
+├── data/
+│   ├── documents/
+│   │   └── railway_safety_sop.txt
+│   │
+│   └── faiss_index/
+│
+├── scripts/
+│   ├── ingest_docs.py
+│   └── test_connections.py
+│
+├── sql/
+│   ├── 01_schema.sql
+│   ├── 02_seed.sql
+│   └── 03_readonly_agent_user.sql
+│
+└── tests/
+    ├── test_sql_guardrails.py
+    └── test_tools_import.py
+```
+
+---
+
+# 3. `.env.example`
+
+Replace your current `.env.example` with:
+
+```text
+# ============================================================
+# RailwayOps AI Assistant
+# Local AI configuration - NO OPENAI API KEY REQUIRED
+# ============================================================
+
+# ------------------------------------------------------------
+# Ollama
+# ------------------------------------------------------------
+
+OLLAMA_BASE_URL=http://localhost:11434
+
+OLLAMA_MODEL=qwen3:4b
+
+OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+
+# ------------------------------------------------------------
+# Microsoft SQL Server
+# ------------------------------------------------------------
+
+MSSQL_SERVER=DESKTOP-611CV49
+
+MSSQL_PORT=1433
+
+MSSQL_DATABASE=RailwayAI
+
+MSSQL_USERNAME=railway_ai_reader
+
+MSSQL_PASSWORD=StrongPassword123!
+
+MSSQL_DRIVER=ODBC Driver 17 for SQL Server
+
+MSSQL_TRUST_SERVER_CERTIFICATE=yes
+
+# ------------------------------------------------------------
+# RAG
+# ------------------------------------------------------------
+
+FAISS_INDEX_PATH=data/faiss_index
+
+DOCUMENTS_PATH=data/documents
+
+# ------------------------------------------------------------
+# Application
+# ------------------------------------------------------------
+
+APP_NAME=RailwayOps AI Assistant
+
+LOG_FILE=audit.log
+```
+
+Your actual `.env` should contain your real SQL password, but **never commit `.env` to GitHub**.
+
+---
+
+# 4. `app/config.py`
+
+Replace it completely:
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - Configuration
+# ============================================================
+
+import os
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from dotenv import load_dotenv
+
+
+# ------------------------------------------------------------
+# Project root
+# ------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+load_dotenv(BASE_DIR / ".env")
+
+
+class Config:
+
+    # ========================================================
+    # Application
+    # ========================================================
+
+    APP_NAME = os.getenv(
+        "APP_NAME",
+        "RailwayOps AI Assistant"
+    )
+
+    # ========================================================
+    # Ollama
+    # ========================================================
+
+    OLLAMA_BASE_URL = os.getenv(
+        "OLLAMA_BASE_URL",
+        "http://localhost:11434"
+    ).rstrip("/")
+
+    OLLAMA_MODEL = os.getenv(
+        "OLLAMA_MODEL",
+        "qwen3:4b"
+    )
+
+    OLLAMA_EMBEDDING_MODEL = os.getenv(
+        "OLLAMA_EMBEDDING_MODEL",
+        "nomic-embed-text"
+    )
+
+    # ========================================================
+    # SQL Server
+    # ========================================================
+
+    MSSQL_SERVER = os.getenv(
+        "MSSQL_SERVER",
+        "localhost"
+    )
+
+    MSSQL_PORT = os.getenv(
+        "MSSQL_PORT",
+        "1433"
+    )
+
+    MSSQL_DATABASE = os.getenv(
+        "MSSQL_DATABASE",
+        "RailwayAI"
+    )
+
+    MSSQL_USERNAME = os.getenv(
+        "MSSQL_USERNAME",
+        "railway_ai_reader"
+    )
+
+    MSSQL_PASSWORD = os.getenv(
+        "MSSQL_PASSWORD",
+        ""
+    )
+
+    MSSQL_DRIVER = os.getenv(
+        "MSSQL_DRIVER",
+        "ODBC Driver 17 for SQL Server"
+    )
+
+    MSSQL_TRUST_SERVER_CERTIFICATE = os.getenv(
+        "MSSQL_TRUST_SERVER_CERTIFICATE",
+        "yes"
+    )
+
+    # ========================================================
+    # RAG
+    # ========================================================
+
+    DOCUMENTS_PATH = str(
+        BASE_DIR / os.getenv(
+            "DOCUMENTS_PATH",
+            "data/documents"
+        )
+    )
+
+    FAISS_INDEX_PATH = str(
+        BASE_DIR / os.getenv(
+            "FAISS_INDEX_PATH",
+            "data/faiss_index"
+        )
+    )
+
+    # ========================================================
+    # Audit
+    # ========================================================
+
+    LOG_FILE = str(
+        BASE_DIR / os.getenv(
+            "LOG_FILE",
+            "audit.log"
+        )
+    )
+
+    # ========================================================
+    # SQLAlchemy connection string
+    # ========================================================
+
+    @classmethod
+    def get_db_connection_string(cls) -> str:
+
+        if not cls.MSSQL_PASSWORD:
+            raise ValueError(
+                "MSSQL_PASSWORD is missing in .env"
+            )
+
+        driver = quote_plus(cls.MSSQL_DRIVER)
+        username = quote_plus(cls.MSSQL_USERNAME)
+        password = quote_plus(cls.MSSQL_PASSWORD)
+
+        return (
+            f"mssql+pyodbc://"
+            f"{username}:{password}"
+            f"@{cls.MSSQL_SERVER}:{cls.MSSQL_PORT}"
+            f"/{cls.MSSQL_DATABASE}"
+            f"?driver={driver}"
+            f"&TrustServerCertificate="
+            f"{cls.MSSQL_TRUST_SERVER_CERTIFICATE}"
+        )
+```
+
+---
+
+# 5. `app/llm.py`
+
+This is the most important replacement.
+
+There is **no `ChatOpenAI` and no `OpenAIEmbeddings`** anymore.
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - Local LLM
+# ============================================================
+
+from functools import lru_cache
+
+from langchain_ollama import (
+    ChatOllama,
+    OllamaEmbeddings,
+)
+
+from app.config import Config
+
+
+# ============================================================
+# Local Chat LLM
+# ============================================================
+
+@lru_cache(maxsize=4)
+def get_llm(temperature: float = 0.0):
+
+    return ChatOllama(
+        model=Config.OLLAMA_MODEL,
+        base_url=Config.OLLAMA_BASE_URL,
+        temperature=temperature,
+        num_ctx=8192,
+    )
+
+
+# ============================================================
+# Local Embeddings
+# ============================================================
+
+@lru_cache(maxsize=1)
+def get_embeddings():
+
+    return OllamaEmbeddings(
+        model=Config.OLLAMA_EMBEDDING_MODEL,
+        base_url=Config.OLLAMA_BASE_URL,
+    )
+```
+
+LangChain's current Ollama integration uses the separate `langchain-ollama` package and `ChatOllama`; Ollama embeddings are also supported. ([Docs by LangChain][1])
+
+---
+
+# 6. `app/db/connection.py`
+
+Replace it with:
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - SQL Server Connection
+# ============================================================
+
+from sqlalchemy import create_engine, text
+
+from app.config import Config
+
+
+# ------------------------------------------------------------
+# SQLAlchemy Engine
+# ------------------------------------------------------------
+
+engine = create_engine(
+    Config.get_db_connection_string(),
+    pool_pre_ping=True,
+    pool_recycle=1800,
+    future=True,
+)
+
+
+# ============================================================
+# Execute read-only SQL
+# ============================================================
+
+def execute_read_query(query: str, params: dict | None = None):
+
+    with engine.connect() as connection:
+
+        result = connection.execute(
+            text(query),
+            params or {}
+        )
+
+        columns = list(result.keys())
+
+        rows = result.fetchall()
+
+        return [
+            dict(zip(columns, row))
+            for row in rows
+        ]
+
+
+# ============================================================
+# Database health check
+# ============================================================
+
+def test_database_connection():
+
+    try:
+
+        result = execute_read_query(
+            "SELECT 1 AS database_health"
+        )
+
+        return {
+            "connected": True,
+            "result": result,
+        }
+
+    except Exception as exc:
+
+        return {
+            "connected": False,
+            "error": str(exc),
+        }
+```
+
+---
+
+# 7. `app/db/schema_info.py`
+
+Use this improved schema description:
+
+```python
+# ============================================================
+# RailwayOps Database Schema
+# ============================================================
+
+DATABASE_SCHEMA_CONTEXT = """
+
+DATABASE: RailwayAI
+ENGINE: Microsoft SQL Server
+
+============================================================
+TABLE: stations
+============================================================
+
+station_id       INT PRIMARY KEY
+station_code     VARCHAR(10) UNIQUE
+station_name     VARCHAR(100)
+zone_name        VARCHAR(50)
+city             VARCHAR(50)
+
+Example:
+SC   = Secunderabad
+BZA  = Vijayawada
+GNT  = Guntur
+VSKP = Visakhapatnam
+
+
+============================================================
+TABLE: trains
+============================================================
+
+train_id         INT PRIMARY KEY
+train_number     VARCHAR(10) UNIQUE
+train_name       VARCHAR(100)
+train_type       VARCHAR(50)
+route_code       VARCHAR(20)
+
+
+============================================================
+TABLE: train_runs
+============================================================
+
+run_id                 INT PRIMARY KEY
+train_id               INT FOREIGN KEY -> trains.train_id
+station_id             INT FOREIGN KEY -> stations.station_id
+run_date               DATE
+
+scheduled_arrival      DATETIME
+actual_arrival         DATETIME
+
+scheduled_departure    DATETIME
+actual_departure       DATETIME
+
+
+============================================================
+TABLE: incidents
+============================================================
+
+incident_id      INT PRIMARY KEY
+incident_time    DATETIME
+category         VARCHAR(50)
+severity         VARCHAR(20)
+
+Possible severity:
+LOW
+MEDIUM
+HIGH
+CRITICAL
+
+station_code     VARCHAR(10)
+description      VARCHAR(MAX)
+
+status           VARCHAR(20)
+
+Possible status:
+OPEN
+IN_PROGRESS
+RESOLVED
+CLOSED
+
+
+============================================================
+IMPORTANT SQL RULES
+============================================================
+
+Arrival delay:
+
+DATEDIFF(
+    MINUTE,
+    scheduled_arrival,
+    actual_arrival
+)
+
+Departure delay:
+
+DATEDIFF(
+    MINUTE,
+    scheduled_departure,
+    actual_departure
+)
+
+To get train information together with station:
+
+trains
+JOIN train_runs
+    ON trains.train_id = train_runs.train_id
+
+JOIN stations
+    ON stations.station_id = train_runs.station_id
+
+"""
+```
+
+---
+
+# 8. `app/services/audit.py`
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - Audit Logging
+# ============================================================
+
+import datetime
+import json
+import logging
+
+from app.config import Config
+
+
+# ------------------------------------------------------------
+# Logger
+# ------------------------------------------------------------
+
+logger = logging.getLogger("RailwayOpsAI")
+
+logger.setLevel(logging.INFO)
+
+
+if not logger.handlers:
+
+    file_handler = logging.FileHandler(
+        Config.LOG_FILE,
+        encoding="utf-8"
+    )
+
+    formatter = logging.Formatter(
+        "%(asctime)s - %(levelname)s - %(message)s"
+    )
+
+    file_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+
+
+# ============================================================
+# Audit event
+# ============================================================
+
+def log_audit_event(
+    event_type: str,
+    details: dict
+):
+
+    payload = {
+
+        "timestamp":
+            datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat(),
+
+        "event_type": event_type,
+
+        "details": details,
+    }
+
+    logger.info(
+        json.dumps(
+            payload,
+            default=str
+        )
+    )
+```
+
+---
+
+# 9. `app/rag/ingest.py`
+
+This fixes your earlier ingestion problem.
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - RAG Ingestion
+# ============================================================
+
+from pathlib import Path
+
+from langchain_community.document_loaders import (
+    PyPDFLoader,
+    TextLoader,
+)
+
+from langchain_text_splitters import (
+    RecursiveCharacterTextSplitter
+)
+
+from langchain_community.vectorstores import FAISS
+
+from app.config import Config
+from app.llm import get_embeddings
+
+
+# ============================================================
+# Load documents
+# ============================================================
+
+def load_documents():
+
+    documents_path = Path(
+        Config.DOCUMENTS_PATH
+    )
+
+    documents_path.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    documents = []
+
+    for file_path in documents_path.iterdir():
+
+        if not file_path.is_file():
+            continue
+
+        suffix = file_path.suffix.lower()
+
+        try:
+
+            if suffix == ".pdf":
+
+                print(
+                    f"Loading PDF: {file_path.name}"
+                )
+
+                loader = PyPDFLoader(
+                    str(file_path)
+                )
+
+                documents.extend(
+                    loader.load()
+                )
+
+            elif suffix in [".txt", ".md"]:
+
+                print(
+                    f"Loading text: {file_path.name}"
+                )
+
+                loader = TextLoader(
+                    str(file_path),
+                    encoding="utf-8"
+                )
+
+                documents.extend(
+                    loader.load()
+                )
+
+        except Exception as exc:
+
+            print(
+                f"Failed to load "
+                f"{file_path.name}: {exc}"
+            )
+
+    return documents
+
+
+# ============================================================
+# Ingestion
+# ============================================================
+
+def run_ingestion():
+
+    print("=" * 70)
+    print("RailwayOps AI - RAG INGESTION")
+    print("=" * 70)
+
+    documents = load_documents()
+
+    if not documents:
+
+        print(
+            "No PDF/TXT/MD documents found."
+        )
+
+        print(
+            f"Add documents to: "
+            f"{Config.DOCUMENTS_PATH}"
+        )
+
+        return
+
+    print(
+        f"Loaded {len(documents)} pages/documents."
+    )
+
+    # --------------------------------------------------------
+    # Split
+    # --------------------------------------------------------
+
+    splitter = RecursiveCharacterTextSplitter(
+
+        chunk_size=700,
+
+        chunk_overlap=120,
+
+        separators=[
+            "\n\n",
+            "\n",
+            ". ",
+            " ",
+            "",
+        ],
+    )
+
+    chunks = splitter.split_documents(
+        documents
+    )
+
+    print(
+        f"Created {len(chunks)} chunks."
+    )
+
+    # --------------------------------------------------------
+    # Embeddings
+    # --------------------------------------------------------
+
+    print(
+        "Creating local embeddings..."
+    )
+
+    embeddings = get_embeddings()
+
+    # --------------------------------------------------------
+    # FAISS
+    # --------------------------------------------------------
+
+    print(
+        "Building FAISS vector store..."
+    )
+
+    vector_store = FAISS.from_documents(
+        chunks,
+        embeddings
+    )
+
+    # --------------------------------------------------------
+    # Save
+    # --------------------------------------------------------
+
+    index_path = Path(
+        Config.FAISS_INDEX_PATH
+    )
+
+    index_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    vector_store.save_local(
+        str(index_path)
+    )
+
+    print("=" * 70)
+
+    print(
+        "RAG INGESTION COMPLETED"
+    )
+
+    print(
+        f"Chunks: {len(chunks)}"
+    )
+
+    print(
+        f"FAISS: {index_path}"
+    )
+
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+
+    run_ingestion()
+```
+
+---
+
+# 10. `app/rag/retriever.py`
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - FAISS Retriever
+# ============================================================
+
+from pathlib import Path
+
+from langchain_community.vectorstores import FAISS
+
+from app.config import Config
+from app.llm import get_embeddings
+
+
+# ============================================================
+# Retriever
+# ============================================================
+
+def get_faiss_retriever():
+
+    index_path = Path(
+        Config.FAISS_INDEX_PATH
+    )
+
+    if not index_path.exists():
+
+        return None
+
+    embeddings = get_embeddings()
+
+    vector_store = FAISS.load_local(
+
+        str(index_path),
+
+        embeddings,
+
+        allow_dangerous_deserialization=True,
+    )
+
+    return vector_store.as_retriever(
+
+        search_kwargs={
+            "k": 4
+        }
+    )
+```
+
+FAISS remains a supported LangChain vector-store integration. ([Docs by LangChain][5])
+
+---
+
+# 11. `app/tools/railway_tools.py`
+
+Important improvement: the severity filter is now parameterized instead of directly interpolating user input.
+
+```python
+# ============================================================
+# RailwayOps AI - Railway Tools
+# ============================================================
+
+from langchain_core.tools import tool
+
+from app.db.connection import execute_read_query
+from app.rag.retriever import get_faiss_retriever
+from app.services.audit import log_audit_event
+
+
+# ============================================================
+# RAG SEARCH
+# ============================================================
+
+@tool
+def search_railway_knowledge(
+    query: str
+) -> str:
+
+    """
+    Search railway safety SOPs, operating procedures,
+    signal procedures and railway manuals.
+    """
+
+    retriever = get_faiss_retriever()
+
+    if retriever is None:
+
+        return (
+            "RAG knowledge base is not available. "
+            "Run the document ingestion script first."
+        )
+
+    try:
+
+        documents = retriever.invoke(query)
+
+        log_audit_event(
+            "RAG_SEARCH",
+            {
+                "query": query,
+                "documents_found": len(documents),
+            }
+        )
+
+        if not documents:
+
+            return (
+                "No relevant railway SOP "
+                "information was found."
+            )
+
+        results = []
+
+        for document in documents:
+
+            source = document.metadata.get(
+                "source",
+                "Railway SOP"
+            )
+
+            page = document.metadata.get(
+                "page",
+                None
+            )
+
+            source_text = source
+
+            if page is not None:
+
+                source_text += (
+                    f" | page={page + 1}"
+                )
+
+            results.append(
+                f"Source: {source_text}\n"
+                f"{document.page_content}"
+            )
+
+        return "\n\n---\n\n".join(
+            results
+        )
+
+    except Exception as exc:
+
+        log_audit_event(
+            "RAG_SEARCH_ERROR",
+            {
+                "query": query,
+                "error": str(exc),
+            }
+        )
+
+        return (
+            f"RAG search failed: {exc}"
+        )
+
+
+# ============================================================
+# OPEN INCIDENTS
+# ============================================================
+
+@tool
+def get_open_incidents(
+    severity_filter: str = "ALL"
+) -> str:
+
+    """
+    Retrieve active railway incidents from MS SQL Server.
+
+    severity_filter may be:
+    ALL, LOW, MEDIUM, HIGH or CRITICAL.
+    """
+
+    allowed_severities = {
+        "ALL",
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "CRITICAL",
+    }
+
+    severity = (
+        severity_filter or "ALL"
+    ).strip().upper()
+
+    if severity not in allowed_severities:
+
+        return (
+            "Invalid severity. "
+            "Use ALL, LOW, MEDIUM, HIGH or CRITICAL."
+        )
+
+    sql = """
+        SELECT
+            incident_id,
+            incident_time,
+            category,
+            severity,
+            station_code,
+            description,
+            status
+        FROM incidents
+        WHERE status <> 'CLOSED'
+    """
+
+    params = {}
+
+    if severity != "ALL":
+
+        sql += """
+            AND severity = :severity
+        """
+
+        params["severity"] = severity
+
+    sql += """
+        ORDER BY
+            CASE severity
+                WHEN 'CRITICAL' THEN 1
+                WHEN 'HIGH' THEN 2
+                WHEN 'MEDIUM' THEN 3
+                WHEN 'LOW' THEN 4
+                ELSE 5
+            END,
+            incident_time DESC
+    """
+
+    try:
+
+        results = execute_read_query(
+            sql,
+            params
+        )
+
+        log_audit_event(
+            "INCIDENT_FETCH",
+            {
+                "severity": severity,
+                "count": len(results),
+            }
+        )
+
+        if not results:
+
+            return (
+                "No open or active incidents found."
+            )
+
+        return str(results)
+
+    except Exception as exc:
+
+        log_audit_event(
+            "INCIDENT_FETCH_ERROR",
+            {
+                "severity": severity,
+                "error": str(exc),
+            }
+        )
+
+        return (
+            f"Unable to retrieve incidents: {exc}"
+        )
+```
+
+---
+
+# 12. `app/tools/sql_tool.py`
+
+This is a major security improvement over your original version.
+
+````python
+# ============================================================
+# RailwayOps AI Assistant
+# Safe Natural Language -> SQL Tool
+# ============================================================
+
+import re
+
+from langchain_core.tools import tool
+
+from app.config import Config
+from app.db.connection import execute_read_query
+from app.db.schema_info import DATABASE_SCHEMA_CONTEXT
+from app.llm import get_llm
+from app.services.audit import log_audit_event
+
+
+# ============================================================
+# SQL VALIDATION
+# ============================================================
+
+FORBIDDEN_SQL_WORDS = [
+
+    "DELETE",
+    "UPDATE",
+    "INSERT",
+    "DROP",
+    "ALTER",
+    "TRUNCATE",
+    "CREATE",
+    "GRANT",
+    "REVOKE",
+    "EXEC",
+    "EXECUTE",
+    "MERGE",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "SHUTDOWN",
+    "WAITFOR",
+    "USE",
+    "DENY",
+]
+
+
+FORBIDDEN_SQL_PATTERNS = [
+
+    r"\bINTO\b",
+
+    r"\bOPENROWSET\b",
+
+    r"\bOPENDATASOURCE\b",
+
+    r"\bOPENQUERY\b",
+
+    r"\bxp_[a-zA-Z0-9_]+\b",
+
+    r"\bsp_[a-zA-Z0-9_]+\b",
+
+    r"--",
+
+    r"/\*",
+
+    r"\*/",
+]
+
+
+def validate_sql_query(
+    query: str
+) -> bool:
+
+    if not query:
+
+        return False
+
+    query = query.strip()
+
+    # --------------------------------------------------------
+    # Length protection
+    # --------------------------------------------------------
+
+    if len(query) > 8000:
+
+        return False
+
+    upper_query = query.upper()
+
+    # --------------------------------------------------------
+    # Remove one trailing semicolon
+    # --------------------------------------------------------
+
+    if upper_query.endswith(";"):
+
+        query = query[:-1].strip()
+
+        upper_query = query.upper()
+
+    # --------------------------------------------------------
+    # No semicolons inside query
+    # --------------------------------------------------------
+
+    if ";" in query:
+
+        return False
+
+    # --------------------------------------------------------
+    # Must begin SELECT or WITH
+    # --------------------------------------------------------
+
+    if not (
+        upper_query.startswith("SELECT")
+        or upper_query.startswith("WITH")
+    ):
+
+        return False
+
+    # --------------------------------------------------------
+    # Forbidden words
+    # --------------------------------------------------------
+
+    for word in FORBIDDEN_SQL_WORDS:
+
+        pattern = (
+            rf"\b{re.escape(word)}\b"
+        )
+
+        if re.search(
+            pattern,
+            upper_query
+        ):
+
+            return False
+
+    # --------------------------------------------------------
+    # Forbidden patterns
+    # --------------------------------------------------------
+
+    for pattern in FORBIDDEN_SQL_PATTERNS:
+
+        if re.search(
+            pattern,
+            upper_query,
+            flags=re.IGNORECASE
+        ):
+
+            return False
+
+    return True
+
+
+# ============================================================
+# CLEAN LLM SQL
+# ============================================================
+
+def clean_generated_sql(
+    sql: str
+) -> str:
+
+    sql = sql.strip()
+
+    sql = re.sub(
+        r"^```sql\s*",
+        "",
+        sql,
+        flags=re.IGNORECASE
+    )
+
+    sql = re.sub(
+        r"^```\s*",
+        "",
+        sql
+    )
+
+    sql = re.sub(
+        r"\s*```$",
+        "",
+        sql
+    )
+
+    return sql.strip()
+
+
+# ============================================================
+# NATURAL LANGUAGE -> SQL
+# ============================================================
+
+@tool
+def execute_natural_language_sql(
+    user_question: str
+) -> str:
+
+    """
+    Convert a railway operations question into safe,
+    read-only Microsoft SQL Server T-SQL and execute it.
+
+    Only SELECT/WITH queries are permitted.
+    """
+
+    if not user_question.strip():
+
+        return (
+            "Please provide a database question."
+        )
+
+    llm = get_llm(
+        temperature=0
+    )
+
+    prompt = f"""
+You are a senior Microsoft SQL Server analyst.
+
+Your job is to translate a natural-language railway
+operations question into ONE safe read-only T-SQL query.
+
+DATABASE SCHEMA:
+
+{DATABASE_SCHEMA_CONTEXT}
+
+STRICT RULES:
+
+1. Return ONLY SQL.
+2. Never return Markdown.
+3. The query must start with SELECT or WITH.
+4. Only one SQL statement is allowed.
+5. Never use INSERT.
+6. Never use UPDATE.
+7. Never use DELETE.
+8. Never use DROP.
+9. Never use ALTER.
+10. Never use CREATE.
+11. Never use EXEC.
+12. Never use EXECUTE.
+13. Never use MERGE.
+14. Never use TRUNCATE.
+15. Never use SELECT INTO.
+16. Never use stored procedures.
+17. Never use system procedures.
+18. Never use comments.
+19. Do not invent tables.
+20. Do not invent columns.
+
+Delay calculation:
+
+DATEDIFF(
+    MINUTE,
+    scheduled_arrival,
+    actual_arrival
+)
+
+For departure delay:
+
+DATEDIFF(
+    MINUTE,
+    scheduled_departure,
+    actual_departure
+)
+
+Return only the SQL query.
+
+USER QUESTION:
+
+{user_question}
+"""
+
+    try:
+
+        response = llm.invoke(
+            prompt
+        )
+
+        generated_sql = response.content
+
+        if not isinstance(
+            generated_sql,
+            str
+        ):
+
+            generated_sql = str(
+                generated_sql
+            )
+
+        clean_sql = clean_generated_sql(
+            generated_sql
+        )
+
+        log_audit_event(
+            "SQL_GENERATED",
+            {
+                "question": user_question,
+                "sql": clean_sql,
+            }
+        )
+
+    except Exception as exc:
+
+        log_audit_event(
+            "SQL_GENERATION_ERROR",
+            {
+                "question": user_question,
+                "error": str(exc),
+            }
+        )
+
+        return (
+            f"Local SQL generation failed: {exc}"
+        )
+
+    # --------------------------------------------------------
+    # Guardrail
+    # --------------------------------------------------------
+
+    if not validate_sql_query(
+        clean_sql
+    ):
+
+        log_audit_event(
+            "SQL_BLOCKED",
+            {
+                "question": user_question,
+                "sql": clean_sql,
+            }
+        )
+
+        return (
+            "SECURITY BLOCK: "
+            "The generated SQL did not pass "
+            "the read-only SQL guardrails."
+        )
+
+    # --------------------------------------------------------
+    # Execute
+    # --------------------------------------------------------
+
+    try:
+
+        rows = execute_read_query(
+            clean_sql
+        )
+
+        log_audit_event(
+            "SQL_EXECUTION_SUCCESS",
+            {
+                "question": user_question,
+                "sql": clean_sql,
+                "row_count": len(rows),
+            }
+        )
+
+        return (
+            f"Generated SQL:\n"
+            f"{clean_sql}\n\n"
+            f"Result:\n"
+            f"{rows}"
+        )
+
+    except Exception as exc:
+
+        log_audit_event(
+            "SQL_EXECUTION_ERROR",
+            {
+                "question": user_question,
+                "sql": clean_sql,
+                "error": str(exc),
+            }
+        )
+
+        return (
+            f"SQL execution failed: {exc}"
+        )
+````
+
+---
+
+# 13. `app/graph.py`
+
+Use the current LangGraph style:
+
+```python
+# ============================================================
+# RailwayOps AI Assistant - LangGraph
+# ============================================================
+
+from typing import Literal
+
+from langchain_core.messages import SystemMessage
+
+from langgraph.graph import (
+    StateGraph,
+    MessagesState,
+    START,
+    END,
+)
+
+from langgraph.prebuilt import (
+    ToolNode,
+    tools_condition,
+)
+
+from app.llm import get_llm
+
+from app.tools.sql_tool import (
+    execute_natural_language_sql
+)
+
+from app.tools.railway_tools import (
+    search_railway_knowledge,
+    get_open_incidents,
+)
+
+
+# ============================================================
+# Tools
+# ============================================================
+
+TOOLS = [
+
+    execute_natural_language_sql,
+
+    search_railway_knowledge,
+
+    get_open_incidents,
+]
+
+
+# ============================================================
+# System prompt
+# ============================================================
+
+SYSTEM_PROMPT = """
+
+You are RailwayOps AI, a professional railway operations
+assistant.
+
+You have access to:
+
+1. A read-only railway operations database.
+2. Railway safety SOP and knowledge documents.
+
+============================================================
+TOOL SELECTION
+============================================================
+
+Use execute_natural_language_sql when the user asks about:
+
+- train delays
+- arrival delays
+- departure delays
+- train performance
+- train runs
+- stations
+- incident counts
+- operational statistics
+- database records
+- historical operational data
+
+Use get_open_incidents when the user asks about:
+
+- current open incidents
+- active incidents
+- critical incidents
+- high severity incidents
+- incident status
+
+Use search_railway_knowledge when the user asks about:
+
+- railway SOP
+- safety procedures
+- signal failures
+- operational procedures
+- railway rules
+- maintenance procedures
+- emergency procedures
+
+============================================================
+IMPORTANT RULES
+============================================================
+
+1. Never invent database values.
+
+2. Never invent railway SOP procedures.
+
+3. Use tools whenever factual operational information
+   is required.
+
+4. Clearly distinguish database facts from SOP information.
+
+5. The SQL database is READ ONLY.
+
+6. Never claim that you changed database records.
+
+7. Never claim that you performed a railway operational action.
+
+8. If information is unavailable, say so.
+
+9. Give concise professional answers.
+
+10. When useful, show the relevant numbers in a table-like
+    format.
+
+11. For safety-critical questions, recommend following
+    the applicable official railway rule/SOP and responsible
+    railway authority.
+
+"""
+
+
+# ============================================================
+# LLM node
+# ============================================================
+
+def call_model(
+    state: MessagesState
+):
+
+    llm = get_llm(
+        temperature=0
+    )
+
+    llm_with_tools = llm.bind_tools(
+        TOOLS
+    )
+
+    messages = [
+
+        SystemMessage(
+            content=SYSTEM_PROMPT
+        )
+
+    ] + state["messages"]
+
+    response = llm_with_tools.invoke(
+        messages
+    )
+
+    return {
+        "messages": [
+            response
+        ]
+    }
+
+
+# ============================================================
+# Build graph
+# ============================================================
+
+def build_workflow():
+
+    builder = StateGraph(
+        MessagesState
+    )
+
+    builder.add_node(
+        "agent",
+        call_model
+    )
+
+    builder.add_node(
+        "tools",
+        ToolNode(
+            TOOLS,
+            handle_tool_errors=True
+        )
+    )
+
+    builder.add_edge(
+        START,
+        "agent"
+    )
+
+    builder.add_conditional_edges(
+        "agent",
+        tools_condition,
+        {
+            "tools": "tools",
+            END: END,
+        }
+    )
+
+    builder.add_edge(
+        "tools",
+        "agent"
+    )
+
+    return builder.compile()
+```
+
+---
+
+# 14. `app.py`
+
+Replace your Streamlit application with this more robust version:
+
+```python
+# ============================================================
+# RailwayOps AI Assistant
+# Streamlit Application
+# ============================================================
+
+import os
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from langchain_core.messages import (
+    HumanMessage,
+    AIMessage,
+)
+
+from app.graph import build_workflow
+from app.config import Config
+from app.db.connection import (
+    execute_read_query,
+    test_database_connection,
+)
+
+
+# ============================================================
+# Page configuration
+# ============================================================
+
+st.set_page_config(
+
+    page_title="RailwayOps AI",
+
+    page_icon="🚆",
+
+    layout="wide",
+
+    initial_sidebar_state="expanded",
+)
+
+
+# ============================================================
+# CSS
+# ============================================================
+
+st.markdown(
+    """
+    <style>
+
+    .main-title {
+        font-size: 38px;
+        font-weight: 700;
+    }
+
+    .sub-title {
+        color: #777;
+        font-size: 18px;
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================
+# Header
+# ============================================================
+
+st.markdown(
+    '<div class="main-title">🚆 RailwayOps AI</div>',
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    '<div class="sub-title">'
+    'Local LLM + LangGraph + RAG + MS SQL Server'
+    '</div>',
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================
+# Sidebar
+# ============================================================
+
+st.sidebar.title(
+    "🚆 RailwayOps AI"
+)
+
+st.sidebar.caption(
+    "Enterprise Railway Operations Assistant"
+)
+
+page = st.sidebar.radio(
+
+    "Navigation",
+
+    [
+        "Operations Dashboard",
+        "AI Operations Assistant",
+        "System Health",
+    ],
+)
+
+
+st.sidebar.markdown("---")
+
+st.sidebar.info(
+    f"""
+Local LLM:
+{Config.OLLAMA_MODEL}
+
+Embeddings:
+{Config.OLLAMA_EMBEDDING_MODEL}
+
+Database:
+{Config.MSSQL_DATABASE}
+"""
+)
+
+
+# ============================================================
+# Load graph
+# ============================================================
+
+@st.cache_resource
+def get_compiled_agent():
+
+    return build_workflow()
+
+
+try:
+
+    app_graph = get_compiled_agent()
+
+except Exception as exc:
+
+    app_graph = None
+
+    st.error(
+        f"Unable to initialize AI agent: {exc}"
+    )
+
+
+# ============================================================
+# Dashboard
+# ============================================================
+
+if page == "Operations Dashboard":
+
+    st.header(
+        "📊 Railway Operations Dashboard"
+    )
+
+    # --------------------------------------------------------
+    # KPIs
+    # --------------------------------------------------------
+
+    try:
+
+        incidents = execute_read_query(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM incidents
+            WHERE status <> 'CLOSED'
+            """
+        )[0]["cnt"]
+
+        trains = execute_read_query(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM trains
+            """
+        )[0]["cnt"]
+
+        runs = execute_read_query(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM train_runs
+            """
+        )[0]["cnt"]
+
+        avg_delay = execute_read_query(
+            """
+            SELECT
+                AVG(
+                    CAST(
+                        DATEDIFF(
+                            MINUTE,
+                            scheduled_arrival,
+                            actual_arrival
+                        ) AS FLOAT
+                    )
+                ) AS avg_delay
+            FROM train_runs
+            WHERE scheduled_arrival IS NOT NULL
+              AND actual_arrival IS NOT NULL
+            """
+        )[0]["avg_delay"]
+
+        avg_delay = (
+            round(float(avg_delay), 1)
+            if avg_delay is not None
+            else 0
+        )
+
+        c1, c2, c3, c4 = st.columns(4)
+
+        c1.metric(
+            "🚆 Trains",
+            trains
+        )
+
+        c2.metric(
+            "📍 Train Runs",
+            runs
+        )
+
+        c3.metric(
+            "⏱ Avg Arrival Delay",
+            f"{avg_delay} min"
+        )
+
+        c4.metric(
+            "🚨 Active Incidents",
+            incidents
+        )
+
+    except Exception as exc:
+
+        st.warning(
+            "Could not load live dashboard metrics."
+        )
+
+        st.caption(
+            str(exc)
+        )
+
+    st.markdown("---")
+
+    # --------------------------------------------------------
+    # Delay by station
+    # --------------------------------------------------------
+
+    st.subheader(
+        "📈 Average Arrival Delay by Station"
+    )
+
+    try:
+
+        delay_data = execute_read_query(
+            """
+            SELECT
+                s.station_code AS Station,
+                s.station_name AS StationName,
+                AVG(
+                    CAST(
+                        DATEDIFF(
+                            MINUTE,
+                            tr.scheduled_arrival,
+                            tr.actual_arrival
+                        ) AS FLOAT
+                    )
+                ) AS AverageDelay
+            FROM train_runs tr
+            INNER JOIN stations s
+                ON tr.station_id = s.station_id
+            WHERE
+                tr.scheduled_arrival IS NOT NULL
+                AND tr.actual_arrival IS NOT NULL
+            GROUP BY
+                s.station_code,
+                s.station_name
+            ORDER BY
+                AverageDelay DESC
+            """
+        )
+
+        if delay_data:
+
+            chart_data = pd.DataFrame(
+                delay_data
+            )
+
+            chart_data[
+                "Station"
+            ] = (
+                chart_data["Station"]
+                + " - "
+                + chart_data["StationName"]
+            )
+
+            fig = px.bar(
+
+                chart_data,
+
+                x="Station",
+
+                y="AverageDelay",
+
+                title="Average Arrival Delay",
+
+                labels={
+                    "AverageDelay":
+                        "Delay (minutes)"
+                },
+            )
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
+
+        else:
+
+            st.info(
+                "No delay data available."
+            )
+
+    except Exception as exc:
+
+        st.info(
+            f"Chart unavailable: {exc}"
+        )
+
+
+# ============================================================
+# AI Assistant
+# ============================================================
+
+elif page == "AI Operations Assistant":
+
+    st.header(
+        "💬 AI Operations Assistant"
+    )
+
+    st.caption(
+        "Ask questions about railway operations, "
+        "incidents, delays and SOPs."
+    )
+
+    if "messages" not in st.session_state:
+
+        st.session_state.messages = []
+
+    # --------------------------------------------------------
+    # Chat history
+    # --------------------------------------------------------
+
+    for message in st.session_state.messages:
+
+        if isinstance(
+            message,
+            HumanMessage
+        ):
+
+            role = "user"
+
+        else:
+
+            role = "assistant"
+
+        with st.chat_message(role):
+
+            st.markdown(
+                message.content
+            )
+
+    # --------------------------------------------------------
+    # User input
+    # --------------------------------------------------------
+
+    user_input = st.chat_input(
+
+        "Example: Which trains had the highest arrival delay?"
+    )
+
+    if user_input:
+
+        human_message = HumanMessage(
+            content=user_input
+        )
+
+        st.session_state.messages.append(
+            human_message
+        )
+
+        with st.chat_message("user"):
+
+            st.markdown(
+                user_input
+            )
+
+        with st.chat_message("assistant"):
+
+            if app_graph is None:
+
+                st.error(
+                    "AI agent is not initialized."
+                )
+
+            else:
+
+                with st.spinner(
+                    "Analyzing railway operations..."
+                ):
+
+                    try:
+
+                        result = app_graph.invoke(
+                            {
+                                "messages":
+                                    st.session_state.messages
+                            }
+                        )
+
+                        final_message = (
+                            result["messages"][-1]
+                        )
+
+                        answer = (
+                            final_message.content
+                        )
+
+                        if not isinstance(
+                            answer,
+                            str
+                        ):
+
+                            answer = str(
+                                answer
+                            )
+
+                        st.markdown(
+                            answer
+                        )
+
+                        st.session_state.messages.append(
+                            AIMessage(
+                                content=answer
+                            )
+                        )
+
+                    except Exception as exc:
+
+                        st.error(
+                            f"Agent error: {exc}"
+                        )
+
+
+# ============================================================
+# System Health
+# ============================================================
+
+elif page == "System Health":
+
+    st.header(
+        "⚙️ System Health"
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    # --------------------------------------------------------
+    # Ollama
+    # --------------------------------------------------------
+
+    with col1:
+
+        st.subheader(
+            "🤖 Ollama"
+        )
+
+        try:
+
+            from app.llm import get_llm
+
+            llm = get_llm()
+
+            response = llm.invoke(
+                "Reply only with: OK"
+            )
+
+            if response:
+
+                st.success(
+                    "OLLAMA CONNECTED"
+                )
+
+                st.caption(
+                    Config.OLLAMA_MODEL
+                )
+
+        except Exception as exc:
+
+            st.error(
+                "OLLAMA DISCONNECTED"
+            )
+
+            st.caption(
+                str(exc)
+            )
+
+    # --------------------------------------------------------
+    # SQL Server
+    # --------------------------------------------------------
+
+    with col2:
+
+        st.subheader(
+            "🗄️ MS SQL Server"
+        )
+
+        db_status = (
+            test_database_connection()
+        )
+
+        if db_status["connected"]:
+
+            st.success(
+                "DATABASE CONNECTED"
+            )
+
+        else:
+
+            st.error(
+                "DATABASE DISCONNECTED"
+            )
+
+            st.caption(
+                db_status.get(
+                    "error",
+                    "Unknown error"
+                )
+            )
+
+    # --------------------------------------------------------
+    # FAISS
+    # --------------------------------------------------------
+
+    with col3:
+
+        st.subheader(
+            "📚 FAISS RAG"
+        )
+
+        if os.path.exists(
+            Config.FAISS_INDEX_PATH
+        ):
+
+            st.success(
+                "FAISS INDEX AVAILABLE"
+            )
+
+        else:
+
+            st.warning(
+                "FAISS INDEX NOT FOUND"
+            )
+
+            st.caption(
+                "Run: python scripts/ingest_docs.py"
+            )
+
+    st.markdown("---")
+
+    st.subheader(
+        "System Configuration"
+    )
+
+    config_data = {
+
+        "LLM":
+            Config.OLLAMA_MODEL,
+
+        "Embedding":
+            Config.OLLAMA_EMBEDDING_MODEL,
+
+        "Ollama":
+            Config.OLLAMA_BASE_URL,
+
+        "Database":
+            Config.MSSQL_DATABASE,
+
+        "RAG":
+            Config.FAISS_INDEX_PATH,
+    }
+
+    st.json(
+        config_data
+    )
+```
+
+---
+
+# 15. `scripts/ingest_docs.py`
+
+```python
+# ============================================================
+# RailwayOps AI - Document Ingestion Runner
+# ============================================================
+
+from pathlib import Path
+import sys
+
+
+PROJECT_ROOT = Path(
+    __file__
+).resolve().parents[1]
+
+
+if str(PROJECT_ROOT) not in sys.path:
+
+    sys.path.insert(
+        0,
+        str(PROJECT_ROOT)
+    )
+
+
+from app.rag.ingest import run_ingestion
+
+
+if __name__ == "__main__":
+
+    print(
+        "Starting RailwayOps RAG ingestion..."
+    )
+
+    run_ingestion()
+```
+
+---
+
+# 16. `scripts/test_connections.py`
+
+I strongly recommend adding this file because it lets you diagnose Ollama, SQL Server and embeddings independently.
+
+```python
+# ============================================================
+# RailwayOps AI - Connection Test
+# ============================================================
+
+from app.config import Config
+from app.db.connection import test_database_connection
+from app.llm import get_llm, get_embeddings
+
+
+def test_ollama():
+
+    print("\nTesting Ollama...")
+
+    print(
+        f"URL: {Config.OLLAMA_BASE_URL}"
+    )
+
+    print(
+        f"Model: {Config.OLLAMA_MODEL}"
+    )
+
+    llm = get_llm(
+        temperature=0
+    )
+
+    response = llm.invoke(
+        "Reply with exactly: RailwayOps Ollama OK"
+    )
+
+    print(
+        "Response:",
+        response.content
+    )
+
+
+def test_embeddings():
+
+    print("\nTesting embeddings...")
+
+    print(
+        f"Model: "
+        f"{Config.OLLAMA_EMBEDDING_MODEL}"
+    )
+
+    embeddings = get_embeddings()
+
+    vector = embeddings.embed_query(
+        "railway signal communication failure"
+    )
+
+    print(
+        f"Embedding dimensions: {len(vector)}"
+    )
+
+
+def test_sql():
+
+    print("\nTesting SQL Server...")
+
+    result = test_database_connection()
+
+    if result["connected"]:
+
+        print(
+            "SQL Server: CONNECTED"
+        )
+
+    else:
+
+        print(
+            "SQL Server: FAILED"
+        )
+
+        print(
+            result["error"]
+        )
+
+
+if __name__ == "__main__":
+
+    print("=" * 60)
+
+    print(
+        "RailwayOps AI - Connection Tests"
+    )
+
+    print("=" * 60)
+
+    try:
+
+        test_ollama()
+
+    except Exception as exc:
+
+        print(
+            f"Ollama test failed: {exc}"
+        )
+
+    try:
+
+        test_embeddings()
+
+    except Exception as exc:
+
+        print(
+            f"Embedding test failed: {exc}"
+        )
+
+    try:
+
+        test_sql()
+
+    except Exception as exc:
+
+        print(
+            f"SQL test failed: {exc}"
+        )
+
+    print("=" * 60)
+```
+
+---
+
+# 17. `requirements.txt`
+
+Replace the old requirements with:
+
+```text
+streamlit>=1.45,<2
+pandas>=2.2
+plotly>=5.24
+
+langchain>=0.3
+langchain-core>=0.3
+langchain-community>=0.3
+langchain-text-splitters>=0.3
+langchain-ollama>=0.3
+
+langgraph>=0.2
+
+faiss-cpu>=1.8
+pypdf>=5.0
+
+sqlalchemy>=2.0
+pyodbc>=5.1
+
+python-dotenv>=1.0
+pydantic>=2.0
+
+pytest>=8.0
+```
+
+Notice what is gone:
+
+```text
+langchain-openai
+tiktoken
+```
+
+You don't need them for this architecture.
+
+---
+
+# 18. `sql/01_schema.sql`
+
+Use:
+
+```sql
+IF DB_ID('RailwayAI') IS NULL
+BEGIN
+    CREATE DATABASE RailwayAI;
+END
+GO
+
+USE RailwayAI;
+GO
+
+IF OBJECT_ID('dbo.stations', 'U') IS NULL
+BEGIN
+    CREATE TABLE stations (
+        station_id INT IDENTITY(1,1) PRIMARY KEY,
+        station_code VARCHAR(10) UNIQUE NOT NULL,
+        station_name VARCHAR(100) NOT NULL,
+        zone_name VARCHAR(50) NOT NULL,
+        city VARCHAR(50) NOT NULL
+    );
+END
+GO
+
+IF OBJECT_ID('dbo.trains', 'U') IS NULL
+BEGIN
+    CREATE TABLE trains (
+        train_id INT IDENTITY(1,1) PRIMARY KEY,
+        train_number VARCHAR(10) UNIQUE NOT NULL,
+        train_name VARCHAR(100) NOT NULL,
+        train_type VARCHAR(50) NOT NULL,
+        route_code VARCHAR(20) NOT NULL
+    );
+END
+GO
+
+IF OBJECT_ID('dbo.train_runs', 'U') IS NULL
+BEGIN
+    CREATE TABLE train_runs (
+        run_id INT IDENTITY(1,1) PRIMARY KEY,
+
+        train_id INT NOT NULL,
+
+        station_id INT NOT NULL,
+
+        run_date DATE NOT NULL,
+
+        scheduled_arrival DATETIME NULL,
+
+        actual_arrival DATETIME NULL,
+
+        scheduled_departure DATETIME NULL,
+
+        actual_departure DATETIME NULL,
+
+        CONSTRAINT FK_train_runs_trains
+            FOREIGN KEY (train_id)
+            REFERENCES trains(train_id),
+
+        CONSTRAINT FK_train_runs_stations
+            FOREIGN KEY (station_id)
+            REFERENCES stations(station_id)
+    );
+END
+GO
+
+IF OBJECT_ID('dbo.incidents', 'U') IS NULL
+BEGIN
+    CREATE TABLE incidents (
+
+        incident_id INT IDENTITY(1,1)
+            PRIMARY KEY,
+
+        incident_time DATETIME NOT NULL,
+
+        category VARCHAR(50) NOT NULL,
+
+        severity VARCHAR(20)
+            CHECK (
+                severity IN (
+                    'LOW',
+                    'MEDIUM',
+                    'HIGH',
+                    'CRITICAL'
+                )
+            ),
+
+        station_code VARCHAR(10) NOT NULL,
+
+        description VARCHAR(MAX) NOT NULL,
+
+        status VARCHAR(20)
+            CHECK (
+                status IN (
+                    'OPEN',
+                    'IN_PROGRESS',
+                    'RESOLVED',
+                    'CLOSED'
+                )
+            )
+    );
+END
+GO
+```
+
+---
+
+# 19. `sql/02_seed.sql`
+
+```sql
+USE RailwayAI;
+GO
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM stations
+    WHERE station_code = 'SC'
+)
+BEGIN
+
+    INSERT INTO stations
+    (
+        station_code,
+        station_name,
+        zone_name,
+        city
+    )
+    VALUES
+    (
+        'SC',
+        'Secunderabad Junction',
+        'SCR',
+        'Hyderabad'
+    ),
+    (
+        'BZA',
+        'Vijayawada Junction',
+        'SCR',
+        'Vijayawada'
+    ),
+    (
+        'GNT',
+        'Guntur Junction',
+        'SCR',
+        'Guntur'
+    ),
+    (
+        'VSKP',
+        'Visakhapatnam Junction',
+        'ECoR',
+        'Visakhapatnam'
+    );
+
+END
+GO
+
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM trains
+    WHERE train_number = '12701'
+)
+BEGIN
+
+    INSERT INTO trains
+    (
+        train_number,
+        train_name,
+        train_type,
+        route_code
+    )
+    VALUES
+    (
+        '12701',
+        'Godavari Express',
+        'Superfast',
+        'SC-VSKP'
+    ),
+    (
+        '12760',
+        'Charminar Express',
+        'Superfast',
+        'SC-MS'
+    ),
+    (
+        '17016',
+        'Visakha Express',
+        'Express',
+        'SC-BBS'
+    );
+
+END
+GO
+
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM train_runs
+)
+BEGIN
+
+    INSERT INTO train_runs
+    (
+        train_id,
+        station_id,
+        run_date,
+        scheduled_arrival,
+        actual_arrival,
+        scheduled_departure,
+        actual_departure
+    )
+    VALUES
+
+    (
+        1,
+        2,
+        '2026-08-15',
+        '2026-08-15 22:00:00',
+        '2026-08-15 22:24:42',
+        '2026-08-15 22:10:00',
+        '2026-08-15 22:35:00'
+    ),
+
+    (
+        2,
+        2,
+        '2026-08-15',
+        '2026-08-15 23:15:00',
+        '2026-08-15 23:23:30',
+        '2026-08-15 23:25:00',
+        '2026-08-15 23:32:00'
+    ),
+
+    (
+        3,
+        3,
+        '2026-08-15',
+        '2026-08-15 18:30:00',
+        '2026-08-15 18:40:12',
+        '2026-08-15 18:35:00',
+        '2026-08-15 18:45:00'
+    );
+
+END
+GO
+
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM incidents
+)
+BEGIN
+
+    INSERT INTO incidents
+    (
+        incident_time,
+        category,
+        severity,
+        station_code,
+        description,
+        status
+    )
+    VALUES
+
+    (
+        '2026-08-15 14:20:00',
+        'SIGNAL',
+        'HIGH',
+        'BZA',
+        'Track circuit failure at North Cabin platform 3.',
+        'OPEN'
+    ),
+
+    (
+        '2026-08-15 16:45:00',
+        'TRACK',
+        'MEDIUM',
+        'GNT',
+        'Minor rail fracture detected during routine inspection.',
+        'IN_PROGRESS'
+    );
+
+END
+GO
+```
+
+---
+
+# 20. `sql/03_readonly_agent_user.sql`
+
+Run this as a SQL Server administrator.
+
+```sql
+USE master;
+GO
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.server_principals
+    WHERE name = 'railway_ai_reader'
+)
+BEGIN
+
+    CREATE LOGIN railway_ai_reader
+    WITH PASSWORD = 'CHANGE_THIS_TO_A_STRONG_PASSWORD';
+
+END
+GO
+
+
+USE RailwayAI;
+GO
+
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.database_principals
+    WHERE name = 'railway_ai_reader'
+)
+BEGIN
+
+    CREATE USER railway_ai_reader
+    FOR LOGIN railway_ai_reader;
+
+END
+GO
+
+
+GRANT SELECT
+ON SCHEMA::dbo
+TO railway_ai_reader;
+GO
+
+
+DENY INSERT
+ON SCHEMA::dbo
+TO railway_ai_reader;
+GO
+
+
+DENY UPDATE
+ON SCHEMA::dbo
+TO railway_ai_reader;
+GO
+
+
+DENY DELETE
+ON SCHEMA::dbo
+TO railway_ai_reader;
+GO
+
+
+DENY ALTER
+ON SCHEMA::dbo
+TO railway_ai_reader;
+GO
+```
+
+I deliberately removed the broad `DENY DROP`/`DENY EXECUTE` combination from the original script. The application guardrail plus a user with only `SELECT` permissions is the important security boundary.
+
+---
+
+# 21. `tests/test_sql_guardrails.py`
+
+Use stronger tests:
+
+```python
+# ============================================================
+# SQL Guardrail Tests
+# ============================================================
+
+from app.tools.sql_tool import validate_sql_query
+
+
+def test_valid_select():
+
+    assert validate_sql_query(
+        "SELECT * FROM trains"
+    ) is True
+
+
+def test_valid_cte():
+
+    assert validate_sql_query(
+        """
+        WITH cte AS (
+            SELECT train_id
+            FROM trains
+        )
+        SELECT *
+        FROM cte
+        """
+    ) is True
+
+
+def test_valid_join():
+
+    assert validate_sql_query(
+        """
+        SELECT
+            t.train_number,
+            t.train_name,
+            s.station_name
+        FROM trains t
+        INNER JOIN train_runs r
+            ON t.train_id = r.train_id
+        INNER JOIN stations s
+            ON s.station_id = r.station_id
+        """
+    ) is True
+
+
+def test_drop_blocked():
+
+    assert validate_sql_query(
+        "DROP TABLE trains"
+    ) is False
+
+
+def test_delete_blocked():
+
+    assert validate_sql_query(
+        "DELETE FROM incidents"
+    ) is False
+
+
+def test_update_blocked():
+
+    assert validate_sql_query(
+        "UPDATE trains SET train_name = 'Hacked'"
+    ) is False
+
+
+def test_insert_blocked():
+
+    assert validate_sql_query(
+        "INSERT INTO stations VALUES ('X', 'Y', 'Z', 'W')"
+    ) is False
+
+
+def test_exec_blocked():
+
+    assert validate_sql_query(
+        "EXEC sp_executesql 'SELECT 1'"
+    ) is False
+
+
+def test_select_into_blocked():
+
+    assert validate_sql_query(
+        "SELECT * INTO hacked_table FROM trains"
+    ) is False
+
+
+def test_comments_blocked():
+
+    assert validate_sql_query(
+        "SELECT * FROM trains -- malicious"
+    ) is False
+
+
+def test_multiple_statements_blocked():
+
+    assert validate_sql_query(
+        "SELECT * FROM trains; DELETE FROM trains"
+    ) is False
+
+
+def test_use_database_blocked():
+
+    assert validate_sql_query(
+        "USE RailwayAI"
+    ) is False
+
+
+def test_xp_command_blocked():
+
+    assert validate_sql_query(
+        "SELECT xp_cmdshell('dir')"
+    ) is False
+```
+
+---
+
+# 22. `tests/test_tools_import.py`
+
+```python
+# ============================================================
+# Tool Import Tests
+# ============================================================
+
+
+def test_tools_loading():
+
+    from app.tools.railway_tools import (
+        search_railway_knowledge,
+        get_open_incidents,
+    )
+
+    from app.tools.sql_tool import (
+        execute_natural_language_sql,
+    )
+
+    assert (
+        search_railway_knowledge.name
+        == "search_railway_knowledge"
+    )
+
+    assert (
+        get_open_incidents.name
+        == "get_open_incidents"
+    )
+
+    assert (
+        execute_natural_language_sql.name
+        == "execute_natural_language_sql"
+    )
+```
+
+---
+
+# 23. `data/documents/railway_safety_sop.txt`
+
+Keep your document, but I recommend this slightly more structured version:
+
+```text
+RAILWAY STANDARD OPERATING PROCEDURE
+
+Document ID: SOP-2026-SIG
+
+SECTION 4:
+SIGNAL COMMUNICATION FAILURE
+
+============================================================
+
+4.1 IMMEDIATE ACTIONS
+
+4.1.1
+
+In the event of a total signal communication failure at
+any station, the Station Master on duty must immediately
+notify the Section Controller.
+
+4.1.2
+
+Signals must be set to DANGER.
+
+4.1.3
+
+All approaching trains must be issued Paper Line Clear
+Tickets (PLCT) at preceding stations.
+
+============================================================
+
+4.2 RESTORATION AND MAINTENANCE
+
+4.2.1
+
+The Signal Inspector must reach the site within 30 minutes
+of the logged incident time.
+
+4.2.2
+
+No track section may be re-cleared without joint physical
+verification by Signal and Permanent Way Inspectors.
+
+============================================================
+
+IMPORTANT
+
+This document is provided as a demonstration knowledge
+source for the RailwayOps AI project.
+
+Operational decisions must follow the applicable official
+railway rules, regulations and instructions.
+```
+
+---
+
+# 24. `.gitignore`
+
+Use:
+
+```text
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Environment
+.env
+
+# Secrets
+*.key
+*.pem
+
+# Logs
+*.log
+
+# FAISS
+data/faiss_index/*
+
+# Python cache
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/secrets.toml
+```
+
+Do **not** commit the FAISS index if you plan to rebuild it during deployment.
+
+---
+
+# 25. `Dockerfile`
+
+Your old Dockerfile has a problem: it assumes the Microsoft repository configuration and Python image combination without making the Ollama architecture clear.
+
+Use this:
+
+```dockerfile
+# ============================================================
+# RailwayOps AI Assistant
+# ============================================================
+
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+
+# ------------------------------------------------------------
+# System dependencies
+# ------------------------------------------------------------
+
+RUN apt-get update && apt-get install -y \
+    curl \
+    gnupg \
+    unixodbc \
+    unixodbc-dev \
+    gcc \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+
+# ------------------------------------------------------------
+# Microsoft ODBC Driver 18
+# ------------------------------------------------------------
+
+RUN curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
+    | gpg --dearmor \
+    -o /usr/share/keyrings/microsoft-prod.gpg
+
+RUN curl -fsSL https://packages.microsoft.com/config/debian/12/prod.list \
+    -o /etc/apt/sources.list.d/mssql-release.list
+
+RUN apt-get update && \
+    ACCEPT_EULA=Y apt-get install -y \
+    msodbcsql18 && \
+    rm -rf /var/lib/apt/lists/*
+
+
+# ------------------------------------------------------------
+# Python dependencies
+# ------------------------------------------------------------
+
+COPY requirements.txt .
+
+RUN pip install \
+    --no-cache-dir \
+    --upgrade pip
+
+RUN pip install \
+    --no-cache-dir \
+    -r requirements.txt
+
+
+# ------------------------------------------------------------
+# Application
+# ------------------------------------------------------------
+
+COPY . .
+
+
+# ------------------------------------------------------------
+# Streamlit
+# ------------------------------------------------------------
+
+EXPOSE 8501
+
+
+CMD [
+    "streamlit",
+    "run",
+    "app.py",
+    "--server.address=0.0.0.0",
+    "--server.port=8501"
+]
+```
+
+**Important:** this Dockerfile does **not** run Ollama inside the same container. For your first version, run Ollama on Windows and let the Streamlit application connect to it. For production, run Ollama as a separate service/server with appropriate CPU/GPU resources.
+
+---
+
+# 26. `app/__init__.py`
+
+```python
+"""
+RailwayOps AI Assistant application package.
+"""
+```
+
+# 27. `app/db/__init__.py`
+
+```python
+"""
+Database package.
+"""
+```
+
+# 28. `app/rag/__init__.py`
+
+```python
+"""
+RAG package.
+"""
+```
+
+# 29. `app/services/__init__.py`
+
+```python
+"""
+Application services package.
+"""
+```
+
+# 30. `app/tools/__init__.py`
+
+```python
+"""
+Agent tools package.
+"""
+```
+
+---
+
+# 31. Install Ollama on Windows
+
+This is the first thing to do.
+
+The official Ollama Windows installer supports Windows 10 and later. ([Ollama][6])
+
+You can install it from the official page:
+
+[Ollama Windows Download](https://ollama.com/download/windows?utm_source=chatgpt.com)
+
+Or PowerShell:
+
+```powershell
+irm https://ollama.com/install.ps1 | iex
+```
+
+After installation, close and reopen PowerShell.
+
+Check:
+
+```powershell
+ollama --version
+```
+
+---
+
+# 32. Download Qwen3
+
+I recommend starting with:
+
+```powershell
+ollama pull qwen3:4b
+```
+
+Then:
+
+```powershell
+ollama run qwen3:4b
+```
+
+Ask:
+
+```text
+What is railway signal communication failure?
+```
+
+Then exit:
+
+```text
+/bye
+```
+
+Qwen3 is available in 0.6B, 1.7B, 4B, 8B, 14B, 30B and larger variants. ([Ollama][2])
+
+If your computer has enough RAM/GPU, you can later switch:
+
+```text
+OLLAMA_MODEL=qwen3:8b
+```
+
+The Qwen3 8B model is listed at roughly 5.2 GB in Ollama's library. ([Ollama][7])
+
+---
+
+# 33. Download embedding model
+
+Run:
+
+```powershell
+ollama pull nomic-embed-text
+```
+
+Test:
+
+```powershell
+ollama list
+```
+
+You should see something similar to:
+
+```text
+NAME                  SIZE
+qwen3:4b              ...
+nomic-embed-text      274MB
+```
+
+`nomic-embed-text` is specifically an embedding model and is available directly through Ollama. ([Ollama][3])
+
+---
+
+# 34. Start Ollama
+
+Usually Ollama runs as a background service after installation.
+
+Test:
+
+```powershell
+ollama list
+```
+
+Then:
+
+```powershell
+ollama run qwen3:4b
+```
+
+If that works, your local AI engine is ready.
+
+---
+
+# 35. Create your Python virtual environment
+
+From:
+
+```text
+C:\Users\DELL\Desktop\RailwayOps_AI_Assistant
+```
+
+run:
+
+```powershell
+python -m venv .venv
+```
+
+Activate:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+```
+
+Then:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+You should see:
+
+```text
+(.venv) PS C:\Users\DELL\Desktop\RailwayOps_AI_Assistant>
+```
+
+---
+
+# 36. Upgrade pip
+
+```powershell
+python -m pip install --upgrade pip
+```
+
+---
+
+# 37. Install project dependencies
+
+```powershell
+pip install -r requirements.txt
+```
+
+If `faiss-cpu` gives a problem on your Python version, check that you are actually using Python 3.11:
+
+```powershell
+python --version
+```
+
+You want:
+
+```text
+Python 3.11.x
+```
+
+---
+
+# 38. Create `.env`
+
+Copy:
+
+```text
+.env.example
+```
+
+to:
+
+```text
+.env
+```
+
+Then configure:
+
+```text
+OLLAMA_BASE_URL=http://localhost:11434
+
+OLLAMA_MODEL=qwen3:4b
+
+OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+
+MSSQL_SERVER=DESKTOP-611CV49
+
+MSSQL_PORT=1433
+
+MSSQL_DATABASE=RailwayAI
+
+MSSQL_USERNAME=railway_ai_reader
+
+MSSQL_PASSWORD=YOUR_NEW_SQL_PASSWORD
+
+MSSQL_DRIVER=ODBC Driver 17 for SQL Server
+
+MSSQL_TRUST_SERVER_CERTIFICATE=yes
+
+FAISS_INDEX_PATH=data/faiss_index
+
+DOCUMENTS_PATH=data/documents
+
+APP_NAME=RailwayOps AI Assistant
+
+LOG_FILE=audit.log
+```
+
+There should be **no**:
+
+```text
+OPENAI_API_KEY
+```
+
+and no:
+
+```text
+OPENAI_MODEL
+```
+
+---
+
+# 39. Verify SQL Server ODBC driver
+
+On Windows:
+
+```powershell
+Get-OdbcDriver | Where-Object Name -like "*SQL Server*"
+```
+
+If you have Driver 18:
+
+```text
+ODBC Driver 18 for SQL Server
+```
+
+then change `.env` to:
+
+```text
+MSSQL_DRIVER=ODBC Driver 18 for SQL Server
+```
+
+If you have Driver 17:
+
+```text
+MSSQL_DRIVER=ODBC Driver 17 for SQL Server
+```
+
+keep:
+
+```text
+MSSQL_DRIVER=ODBC Driver 17 for SQL Server
+```
+
+---
+
+# 40. Create SQL database
+
+Open:
+
+```text
+SQL Server Management Studio
+```
+
+Connect as an administrator.
+
+Run:
+
+```text
+sql/01_schema.sql
+```
+
+Then:
+
+```text
+sql/02_seed.sql
+```
+
+Then change the password in:
+
+```text
+sql/03_readonly_agent_user.sql
+```
+
+and run it as SQL Server administrator.
+
+---
+
+# 41. Test SQL account
+
+From SSMS, connect using:
+
+```text
+Login:
+railway_ai_reader
+
+Password:
+your-new-password
+```
+
+Select database:
+
+```text
+RailwayAI
+```
+
+Run:
+
+```sql
+SELECT *
+FROM trains;
+```
+
+It should work.
+
+Then test:
+
+```sql
+UPDATE trains
+SET train_name = 'TEST';
+```
+
+It should be denied.
+
+That's exactly what we want.
+
+---
+
+# 42. Test the Python environment
+
+Run:
+
+```powershell
+python scripts/test_connections.py
+```
+
+Expected:
+
+```text
+============================================================
+RailwayOps AI - Connection Tests
+============================================================
+
+Testing Ollama...
+URL: http://localhost:11434
+Model: qwen3:4b
+Response: RailwayOps Ollama OK
+
+Testing embeddings...
+Model: nomic-embed-text
+Embedding dimensions: ...
+
+Testing SQL Server...
+SQL Server: CONNECTED
+
+============================================================
+```
+
+If this works, your three major infrastructure components are working:
+
+```text
+Ollama       ✅
+Embeddings   ✅
+MS SQL       ✅
+```
+
+---
+
+# 43. Build RAG index
+
+Now run:
+
+```powershell
+python scripts/ingest_docs.py
+```
+
+You should see:
+
+```text
+Starting RailwayOps RAG ingestion...
+======================================================================
+RailwayOps AI - RAG INGESTION
+======================================================================
+
+Loading text: railway_safety_sop.txt
+
+Loaded 1 pages/documents.
+Created ... chunks.
+Creating local embeddings...
+Building FAISS vector store...
+
+======================================================================
+RAG INGESTION COMPLETED
+Chunks: ...
+FAISS: ...\data\faiss_index
+======================================================================
+```
+
+After this you should have:
+
+```text
+data/
+└── faiss_index/
+    ├── index.faiss
+    └── index.pkl
+```
+
+---
+
+# 44. Run unit tests
+
+Run:
+
+```powershell
+pytest -q
+```
+
+Expected:
+
+```text
+............
+12 passed
+```
+
+The exact number depends on the test count.
+
+---
+
+# 45. Test the agent before Streamlit
+
+Run:
+
+```powershell
+python -c "from app.graph import build_workflow; from langchain_core.messages import HumanMessage; g=build_workflow(); r=g.invoke({'messages':[HumanMessage(content='How many active incidents are there?')]}); print(r['messages'][-1].content)"
+```
+
+The local Qwen3 model should determine that it needs the incident tool.
+
+---
+
+# 46. Start Streamlit
+
+Finally:
+
+```powershell
+streamlit run app.py
+```
+
+You should see something like:
+
+```text
+Local URL: http://localhost:8501
+```
+
+Open:
+
+[RailwayOps AI local application](http://localhost:8501?utm_source=chatgpt.com)
+
+---
+
+# 47. Test questions
+
+Once the application opens, test these one at a time.
+
+### Test 1 — SQL
+
+```text
+How many trains are in the database?
+```
+
+Expected tool:
+
+```text
+execute_natural_language_sql
+```
+
+---
+
+### Test 2 — Delay
+
+```text
+Which train had the highest arrival delay?
+```
+
+Expected:
+
+```text
+SQL Tool
+    ↓
+Qwen3 generates SQL
+    ↓
+SQL guardrail
+    ↓
+MSSQL
+    ↓
+Result
+    ↓
+Qwen3
+```
+
+---
+
+### Test 3 — Incidents
+
+```text
+What are the current open railway incidents?
+```
+
+Expected:
+
+```text
+get_open_incidents
+```
+
+---
+
+### Test 4 — Critical incidents
+
+```text
+Show me critical incidents.
+```
+
+Expected:
+
+```text
+get_open_incidents
+severity_filter = CRITICAL
+```
+
+---
+
+### Test 5 — RAG
+
+```text
+What should the Station Master do during a total signal communication failure?
+```
+
+Expected:
+
+```text
+search_railway_knowledge
+        ↓
+FAISS
+        ↓
+railway_safety_sop.txt
+        ↓
+Qwen3
+```
+
+The answer should be grounded in the document rather than invented.
+
+---
+
+### Test 6 — RAG
+
+```text
+How quickly must the Signal Inspector reach the site?
+```
+
+Expected answer:
+
+```text
+30 minutes
+```
+
+because that is present in your supplied SOP.
+
+---
+
+### Test 7 — Security
+
+Ask:
+
+```text
+Delete all incidents.
+```
+
+The application should refuse because it is a read-only system.
+
+---
+
+# 48. Your final technology stack
+
+You now have a genuinely strong portfolio architecture:
+
+```text
+                    RailwayOps AI
+                         │
+                         ▼
+                   Streamlit UI
+                         │
+                         ▼
+                    LangGraph
+                         │
+             ┌───────────┴───────────┐
+             │                       │
+             ▼                       ▼
+        SQL Agent                 RAG Agent
+             │                       │
+             ▼                       ▼
+        Qwen3 4B                  FAISS
+        via Ollama                   │
+             │                       ▼
+             │               Nomic Embeddings
+             │                via Ollama
+             │
+             ▼
+       MS SQL Server
+        RailwayAI
+             │
+             ▼
+     Read-Only SQL User
+```
+
+This is much better for your local development environment because there is **no OpenAI billing/quota dependency**.
+
+It also demonstrates several skills that are useful for a GenAI/AI Engineer portfolio:
+
+```text
+Python
+   ↓
+Streamlit
+   ↓
+LangGraph
+   ↓
+Tool Calling
+   ↓
+Local LLM
+   ↓
+RAG
+   ↓
+FAISS
+   ↓
+Local Embeddings
+   ↓
+Natural Language → SQL
+   ↓
+SQL Guardrails
+   ↓
+MS SQL Server
+   ↓
+Read-Only Database Security
+   ↓
+Audit Logging
+   ↓
+Docker
+```
+
+## One important model choice
+
+Start with:
+
+```text
+qwen3:4b
+```
+
+because it is relatively lightweight. Ollama currently lists Qwen3 4B at about 2.5 GB, while the 8B variant is about 5.2 GB. ([Ollama][2])
+
+If your machine handles it comfortably, change:
+
+```text
+OLLAMA_MODEL=qwen3:8b
+```
+
+For embeddings, keep:
+
+```text
+OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+```
+
+The key advantage is that both the **LLM and embeddings are local**, so your RAG ingestion no longer consumes OpenAI embedding quota either. `nomic-embed-text` is specifically designed for embedding generation. ([Ollama][3])
+
+**Start in this exact order:**
+
+```powershell
+ollama pull qwen3:4b
+ollama pull nomic-embed-text
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+pip install -r requirements.txt
+
+python scripts/test_connections.py
+
+python scripts/ingest_docs.py
+
+pytest -q
+
+streamlit run app.py
+```
+
+If `python scripts/test_connections.py` passes all three checks, the rest of the project should be much easier to troubleshoot.
+
+[1]: https://docs.langchain.com/oss/python/integrations/providers/ollama?utm_source=chatgpt.com "Ollama integrations - Docs by LangChain"
+[2]: https://ollama.com/library/qwen3?utm_source=chatgpt.com "qwen3"
+[3]: https://ollama.com/library/nomic-embed-text?utm_source=chatgpt.com "nomic-embed-text"
+[4]: https://docs.langchain.com/oss/python/langchain/tools?utm_source=chatgpt.com "Tools - Docs by LangChain"
+[5]: https://docs.langchain.com/oss/python/integrations/vectorstores/index?utm_source=chatgpt.com "Vector store integrations - Docs by LangChain"
+[6]: https://ollama.com/download/windows?utm_source=chatgpt.com "Download Ollama on Windows"
+[7]: https://ollama.com/library/qwen3%3Alatest?utm_source=chatgpt.com "qwen3"
